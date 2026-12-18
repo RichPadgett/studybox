@@ -1,7 +1,7 @@
 import { readFileSync, statfsSync } from "node:fs";
 import { execFile } from "node:child_process";
 import { readdir, stat, writeFile } from "node:fs/promises";
-import { availableParallelism, loadavg } from "node:os";
+import { availableParallelism, loadavg, uptime as osUptime } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { promisify } from "node:util";
@@ -25,6 +25,9 @@ import { ZoomRunnerProcessClient } from "./zoomRunnerProcessClient.js";
 import { createZoomSdkJwt } from "./zoomSdkJwt.js";
 import { ZoomZakService } from "./zoomZakService.js";
 import { matchZoomRecording } from "./zoomRecordingMatcher.js";
+import { AttendanceStore, type AttendanceRecord } from "./attendance.js";
+import { CalendarEventsSender, getCalendarEventsConfig } from "./calendarEvents.js";
+import { AutoStartStore, decideAutoStart, findScheduledOccurrence } from "./meetingAutoStart.js";
 
 const execFileAsync = promisify(execFile);
 
@@ -119,6 +122,19 @@ export class StudyBoxAppliance {
   private debugHeartbeatTimer?: NodeJS.Timeout;
   private oledScreensaverTimer?: NodeJS.Timeout;
   private oledScreensaverActive = false;
+  /** "startup" until the first Wi-Fi check, so a connection made during boot still gets its success signal. */
+  private oledWifiSignature = "startup";
+  private oledWifiDoneUntil?: number;
+  /** Signed meeting/schedule events for the church calendar (off unless STUDYBOX_CALENDAR_EVENTS_SECRET is set). */
+  private readonly calendarEvents = new CalendarEventsSender({
+    config: getCalendarEventsConfig(),
+    getState: () => ({ meeting: this.meeting.getState(), settings: this.settingsStore.get() }),
+    log: (input) => this.log({ source: "calendar-events", ...input })
+  });
+  private readonly attendance = new AttendanceStore(() => this.settingsStore.get().schedule.timezone);
+  private ledFlashUntil = 0;
+  private ledWrappingUp = false;
+  private oledWifiTimer?: NodeJS.Timeout;
   private oledScreensaverPosition = 0;
   private lastOledActivityAt = Date.now();
   private zoomEndInFlight?: Promise<StudyBoxSnapshot>;
@@ -134,6 +150,12 @@ export class StudyBoxAppliance {
   private meetingDesiredLive = false;
   private meetingIntentRequestedAt?: string;
   private meetingSupervisorTimer?: NodeJS.Timeout;
+  private autoStartTimer?: NodeJS.Timeout;
+  private autoStartTickInFlight = false;
+  private readonly autoStartStore = new AutoStartStore();
+  private readonly autoStartLeadMinutes = Number(process.env.STUDYBOX_AUTO_START_LEAD_MINUTES ?? 10);
+  private readonly autoStartGraceMinutes = Number(process.env.STUDYBOX_AUTO_START_GRACE_MINUTES ?? 180);
+  private readonly autoStartMeetingRetryMs = Number(process.env.STUDYBOX_AUTO_START_RETRY_MS ?? 2 * 60_000);
   private meetingRecoveryInFlight?: Promise<MeetingState>;
   private meetingRecoveryAttempt = 0;
   private meetingRecoveryActive = false;
@@ -143,7 +165,13 @@ export class StudyBoxAppliance {
   private readonly meetingSupervisorIntervalMs = Number(process.env.STUDYBOX_ZOOM_SUPERVISOR_INTERVAL_MS ?? 3_000);
   private readonly meetingReconnectGraceMs = Number(process.env.STUDYBOX_ZOOM_RECONNECT_GRACE_MS ?? 30_000);
   private readonly meetingReconnectMaxDelayMs = Number(process.env.STUDYBOX_ZOOM_RECONNECT_MAX_DELAY_MS ?? 60_000);
-  private readonly meetingTerminalRecoveryAttempts = Math.max(2, Number(process.env.STUDYBOX_ZOOM_RECONNECT_TERMINAL_ATTEMPTS ?? 5));
+  // While the study is meant to be live, never give up: keep retrying at most a
+  // minute apart. (Nov 14 gave up after 5 quick crashes and lost track of a
+  // meeting it then joined anyway.) Set the env var to restore a limit.
+  private readonly meetingTerminalRecoveryAttempts = Math.max(2, Number(process.env.STUDYBOX_ZOOM_RECONNECT_TERMINAL_ATTEMPTS ?? Infinity));
+  /** A join still progressing in Zoom gets this long before StudyBox restarts it. */
+  private readonly meetingJoinProgressGraceMs = Number(process.env.STUDYBOX_ZOOM_JOIN_PROGRESS_GRACE_MS ?? 120_000);
+  private meetingJoiningSince = 0;
   private readonly meetingInitialConnectGraceMs = Number(process.env.STUDYBOX_ZOOM_INITIAL_CONNECT_GRACE_MS ?? 30_000);
   private readonly meetingIntentMaxAgeMs = Number(process.env.STUDYBOX_ZOOM_INTENT_MAX_AGE_MS ?? 12 * 60 * 60 * 1000);
   private readonly sessionWrapupStore = new SessionWrapupStore(
@@ -229,12 +257,21 @@ export class StudyBoxAppliance {
     await this.oled.showPage("home");
     await this.syncLeds();
     this.startMeetingSupervisor();
+    await this.autoStartStore.load();
+    this.startAutoStart();
+    await this.calendarEvents.start().catch((error: unknown) => console.error("StudyBox calendar events failed to start", error));
     this.oledScreensaverTimer = setInterval(() => {
       void this.updateOledScreensaver().catch((error: unknown) => {
         console.error("StudyBox OLED screensaver update failed", error);
       });
     }, 30_000);
     this.oledScreensaverTimer.unref();
+    this.oledWifiTimer = setInterval(() => {
+      void this.refreshWifiOled().catch((error: unknown) => {
+        console.error("StudyBox OLED Wi-Fi setup update failed", error);
+      });
+    }, 2_000);
+    this.oledWifiTimer.unref();
     const debugIntervalMs = process.env.STUDYBOX_DEBUG_HEARTBEAT_MS
       ? Number(process.env.STUDYBOX_DEBUG_HEARTBEAT_MS)
       : 0;
@@ -350,6 +387,13 @@ export class StudyBoxAppliance {
     const previous = this.meeting.getState();
     const current = await this.meeting.syncState();
     this.meetingSyncAt = Date.now();
+    // Tell the calendar right away on a real status change (it never throws or waits on the network).
+    this.calendarEvents.noteMeeting(current);
+    if (current.status === "live" && current.participants.length > 0) {
+      await this.attendance.observe(current.participants, current.meetingId).catch((error: unknown) => {
+        console.error("StudyBox attendance record failed", error);
+      });
+    }
     const urgentBefore = previous.waitingRoom.length > 0 || previous.raisedHands.length > 0;
     const urgentNow = current.waitingRoom.length > 0 || current.raisedHands.length > 0;
     const stateChanged = previous.status !== current.status
@@ -377,9 +421,15 @@ export class StudyBoxAppliance {
     }
     if (urgentNow || urgentBefore !== urgentNow) {
       await this.oled.showPage("home");
+    } else if (previous.status !== current.status && current.status !== "idle") {
+      // Zoom starting (button, schedule or web): show Study Status, whatever page was up.
+      await this.showStudyStatus();
     } else if (stateChanged) {
       await this.renderCurrentOledPage();
     }
+    // Lights follow Zoom too (joining -> live turned the button blue only once
+    // something else, like starting the recording, happened to re-sync them).
+    if (stateChanged) await this.syncLeds();
     return current;
   }
 
@@ -448,6 +498,96 @@ export class StudyBoxAppliance {
     }
   }
 
+  private startAutoStart(): void {
+    if (this.autoStartTimer) return;
+    const tick = () => void this.runAutoStartTick().catch((error: unknown) => {
+      console.error(`Scheduled auto-start failed: ${error instanceof Error ? error.message : String(error)}`);
+    });
+    this.autoStartTimer = setInterval(tick, 30_000);
+    this.autoStartTimer.unref();
+    // Give the Zoom runner and audio a moment to settle after boot before the first check.
+    setTimeout(tick, 20_000).unref();
+  }
+
+  private async runAutoStartTick(): Promise<void> {
+    if (this.autoStartTickInFlight) return;
+    this.autoStartTickInFlight = true;
+    try {
+      const schedule = this.settingsStore.get().schedule;
+      if (!schedule.autoStartMeeting) return;
+      const now = new Date();
+      const occurrence = findScheduledOccurrence(now, schedule, {
+        leadMinutes: this.autoStartLeadMinutes,
+        graceMinutes: this.autoStartGraceMinutes
+      });
+      if (!occurrence) return;
+
+      let record = this.autoStartStore.get(occurrence.key);
+      const meeting = this.meeting.getState();
+      // Remember what already happened this occurrence, however it was started, so a
+      // remote meeting end is never undone by auto-start.
+      if (meeting.status === "live" && !record.meetingLiveAt) {
+        record = await this.autoStartStore.update(occurrence.key, { meetingLiveAt: now.toISOString() });
+      }
+
+      const action = decideAutoStart({
+        schedule,
+        occurrence,
+        record,
+        meetingStatus: meeting.status,
+        meetingDesiredLive: this.meetingDesiredLive,
+        nowMs: now.getTime(),
+        meetingRetryMs: this.autoStartMeetingRetryMs
+      });
+      const context: ActionContext = { source: "scheduler", actor: "auto-start" };
+
+      if (action === "start-meeting") {
+        const firstAttempt = !record.meetingRequestedAt;
+        await this.autoStartStore.update(occurrence.key, {
+          meetingRequestedAt: record.meetingRequestedAt ?? now.toISOString(),
+          lastMeetingAttemptAt: now.toISOString()
+        });
+        await this.log({
+          source: "scheduler",
+          actor: "auto-start",
+          level: firstAttempt ? "info" : "warn",
+          action: "schedule.autoStart.meeting",
+          result: "success",
+          message: firstAttempt
+            ? `Scheduled ${schedule.dayOfWeek} ${schedule.time} study: starting Zoom`
+            : "Scheduled study: Zoom is not live yet; trying again",
+          details: { occurrence: occurrence.key, minutesFromStart: occurrence.minutesFromStart }
+        });
+        try {
+          await this.startMeeting(context);
+        } catch (error) {
+          await this.log({
+            source: "scheduler",
+            actor: "auto-start",
+            level: "error",
+            action: "schedule.autoStart.meeting",
+            result: "failure",
+            message: `Scheduled Zoom start failed; retrying in ${Math.round(this.autoStartMeetingRetryMs / 60_000)} min: ${error instanceof Error ? error.message : String(error)}`,
+            details: { occurrence: occurrence.key }
+          });
+        }
+      }
+    } finally {
+      this.autoStartTickInFlight = false;
+    }
+  }
+
+  /** A person ended the meeting during a scheduled study; auto-start must not restart it. */
+  private async suppressMeetingAutoStart(context: ActionContext): Promise<void> {
+    if (context.source === "scheduler" || context.source === "system") return;
+    const occurrence = findScheduledOccurrence(new Date(), this.settingsStore.get().schedule, {
+      leadMinutes: this.autoStartLeadMinutes,
+      graceMinutes: this.autoStartGraceMinutes
+    });
+    if (!occurrence) return;
+    await this.autoStartStore.update(occurrence.key, { meetingSuppressed: true });
+  }
+
   private async superviseMeeting(): Promise<void> {
     if (this.meetingRecoveryInFlight) return;
     const current = await this.syncMeetingState();
@@ -482,6 +622,7 @@ export class StudyBoxAppliance {
       }
       this.meetingRecoveryAttempt = 0;
       this.meetingRecoveryActive = false;
+      this.meetingJoiningSince = 0;
       this.meetingNonLiveSince = 0;
       this.meetingNextRecoveryAt = 0;
       return;
@@ -494,6 +635,15 @@ export class StudyBoxAppliance {
     }
     if (current.status === "starting" && now - this.meetingNonLiveSince < this.meetingReconnectGraceMs) {
       return;
+    }
+    // Zoom is visibly working on the join (connecting, waiting for host, in the
+    // waiting room): restarting the runner now would only throw that progress away.
+    const joining = current.status === "starting" && ["connecting", "waiting-for-host", "waiting-room", "reconnecting", "in-meeting"].includes(current.sdkStatus ?? "");
+    if (joining) {
+      if (!this.meetingJoiningSince) this.meetingJoiningSince = now;
+      if (now - this.meetingJoiningSince < this.meetingJoinProgressGraceMs) return;
+    } else {
+      this.meetingJoiningSince = 0;
     }
     if (now < this.meetingNextRecoveryAt) return;
 
@@ -607,6 +757,11 @@ export class StudyBoxAppliance {
       }
     });
     await this.scheduler.updateSchedule(saved.schedule);
+    this.calendarEvents.observe();
+    // The home screen shows the scheduled day and time: redraw it with the new schedule.
+    if (this.oled.getCurrentPage().id === "home") {
+      await this.oled.showPage("home").catch((error: unknown) => console.error("StudyBox OLED refresh after settings save failed", error));
+    }
     await this.log({
       source: context.source ?? "web",
       actor: context.actor,
@@ -745,6 +900,7 @@ export class StudyBoxAppliance {
 
   private async endMeetingOnce(context: ActionContext): Promise<StudyBoxSnapshot> {
     await this.wakeOled();
+    await this.suppressMeetingAutoStart(context);
     // Clear intent first so a concurrent health check cannot undo an
     // intentional long-press stop by rejoining the meeting.
     await this.setMeetingDesiredLive(false);
@@ -866,6 +1022,7 @@ export class StudyBoxAppliance {
       await this.meeting.startZoomRecording(dirname(podcast.activeRecording.filePath));
     }
     const captureStarted = podcast.status === "recording";
+    await this.showStudyStatus();
     await this.logAction(
       captureStarted ? "podcast.recording.start" : "podcast.recording.waitingForAudio",
       captureStarted ? "Recording started" : "Recording requested; waiting for DJI audio",
@@ -1124,6 +1281,11 @@ export class StudyBoxAppliance {
     });
   }
 
+  /** Everyone seen in Zoom for a study date (default: the most recent study). */
+  async getAttendance(date?: string): Promise<AttendanceRecord | undefined> {
+    return this.attendance.get(date);
+  }
+
   async recordAudit(context: AuditContext & { source: LogSource; level: LogLevel; message: string; result?: LogResult }): Promise<StudyBoxSnapshot> {
     await this.log(context);
     return this.snapshot();
@@ -1239,6 +1401,8 @@ export class StudyBoxAppliance {
       cpuPercent: getCpuPercent(),
       ssdPercent: getRootDiskPercent(),
       wifiConnected: getWifiConnected(),
+      ...getWifiSetupState(),
+      nextMeeting: formatNextMeeting(this.settingsStore.get().schedule),
       temperatureC: getTemperatureC()
     };
   }
@@ -1381,6 +1545,60 @@ export class StudyBoxAppliance {
     await this.oled.showPage(renderedPage.id);
   }
 
+  /**
+   * Walks the screen through Wi-Fi setup as it happens: step 1 (QR to join the
+   * hotspot) -> step 2 as soon as a phone joins (QR to open the setup page) ->
+   * step 3 once the page is open -> connecting -> connected, or back to the steps
+   * with the reason it failed.
+   */
+  /** Recording finished but still being joined into its final file(s) or backed up. */
+  private isWrappingUp(): boolean {
+    return this.podcast.getState().status === "stopping"
+      || this.backup.getState().bundles.some((bundle) => bundle.status === "zipping" || bundle.status === "uploading" || bundle.status === "promoting");
+  }
+
+  private async refreshWifiOled(): Promise<void> {
+    // Re-sync the lights whenever wrap-up starts or ends (the 2 s Wi-Fi tick doubles as its watcher).
+    const wrapping = this.isWrappingUp();
+    if (wrapping !== this.ledWrappingUp) {
+      this.ledWrappingUp = wrapping;
+      await this.syncLeds();
+    }
+    const wifi = getWifiSetupState();
+    const active = wifi.wifiMode === "searching" || wifi.wifiMode === "setup" || wifi.wifiMode === "trying";
+    const signature = active
+      ? [wifi.wifiMode, wifi.wifiSsid, wifi.wifiSetupError, wifi.wifiSetupPhoneJoined, wifi.wifiSetupPageOpened].join("|")
+      : "normal";
+    const previous = this.oledWifiSignature;
+    if (signature === previous) {
+      if (this.oledWifiDoneUntil && Date.now() >= this.oledWifiDoneUntil) {
+        this.oledWifiDoneUntil = undefined;
+        await this.oled.showPage("home");
+      }
+      return;
+    }
+    this.oledWifiSignature = signature;
+    if (active) await this.syncLeds();
+    await this.wakeOled();
+    if (active) {
+      this.oledWifiDoneUntil = undefined;
+      await this.oled.showPage("wifiSetup");
+    } else if (wifi.wifiMode === "connected" && (previous !== "normal" && previous !== "startup" || (previous === "startup" && osUptime() < 240))) {
+      // Leaving setup: three purple blinks on the buttons, and confirm on screen
+      // for a minute, then return to the home page.
+      this.ledFlashUntil = Date.now() + 2_200;
+      await this.leds.flashWifiConnected?.();
+      setTimeout(() => {
+        this.ledFlashUntil = 0;
+        void this.syncLeds().catch((error: unknown) => console.error("StudyBox LED sync after Wi-Fi flash failed", error));
+      }, 2_300).unref();
+      this.oledWifiDoneUntil = Date.now() + 60_000;
+      await this.oled.render({ id: "wifiSetup", title: "WIFI DONE", lines: [wifi.wifiSsid ?? ""] });
+    } else {
+      await this.oled.showPage("home");
+    }
+  }
+
   private async updateOledScreensaver(): Promise<void> {
     const idleLongEnough = Date.now() - this.lastOledActivityAt >= this.oledScreensaverIdleMs;
     if (!idleLongEnough || !this.canUseOledScreensaver()) {
@@ -1404,6 +1622,19 @@ export class StudyBoxAppliance {
       return;
     }
 
+    // Holding Page again while setup is open is the way out: leave the hotspot and
+    // go back to the saved networks (no reboot needed).
+    const wifiMode = getWifiSetupState().wifiMode;
+    if (wifiMode === "setup" || wifiMode === "trying") {
+      await this.logAction("wifi.setup.leave", "Leaving Wi-Fi setup; trying saved networks", { source: "button", actor: "wifi-setup-chord" });
+      try {
+        await execFileAsync("sudo", ["-n", "systemd-run", "--no-block", "--collect", `--unit=studybox-wifi-leave-${Date.now()}`, "/opt/studybox/scripts/studybox-wifi-fallback.sh", "leave"], { timeout: 15_000 });
+      } catch (error) {
+        console.error(`StudyBox Wi-Fi setup leave failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      return;
+    }
+
     await this.logAction("wifi.setup.request", "Wi-Fi setup mode requested", { source: "button", actor: "wifi-setup-chord" });
     try {
       await writeFile("/tmp/studybox-force-wifi-setup", `${Date.now()}\n`);
@@ -1418,9 +1649,16 @@ export class StudyBoxAppliance {
     const recordingIdle = this.podcast.getState().status === "idle";
     const backupIdle = !this.backup.getState().bundles.some((bundle) => bundle.status === "zipping" || bundle.status === "uploading" || bundle.status === "promoting");
     return meetingIdle
+      && !["searching", "setup", "trying"].includes(getWifiSetupState().wifiMode ?? "")
+      && !this.oledWifiDoneUntil
       && recordingIdle
       && backupIdle
       && !isNearScheduledMeeting(new Date(), this.settingsStore.get().schedule, this.oledScheduleGuardMinutes);
+  }
+
+  private async showStudyStatus(): Promise<void> {
+    await this.wakeOled();
+    await this.oled.showPage("meeting").catch((error: unknown) => console.error("StudyBox OLED Study Status render failed", error));
   }
 
   private async wakeOled(): Promise<void> {
@@ -1475,6 +1713,19 @@ export class StudyBoxAppliance {
   }
 
   private async syncLeds(): Promise<void> {
+    if (Date.now() < this.ledFlashUntil) return;
+    // Wi-Fi setup takes over both buttons (purple) so it is obvious the box is in
+    // a different mode; normal colors come back once it is connected.
+    const wifiMode = getWifiSetupState().wifiMode;
+    if (this.leds.setWifiSetup && (wifiMode === "searching" || wifiMode === "setup" || wifiMode === "trying")) {
+      await this.leds.setWifiSetup(wifiMode === "searching" ? "searching" : wifiMode === "setup" ? "waiting" : "connecting");
+      return;
+    }
+    await this.leds.setWifiSetup?.("off");
+    if (this.leds.setWrappingUp && this.isWrappingUp()) {
+      await this.leds.setWrappingUp(true);
+      return;
+    }
     const status = this.getSystemStatus();
     await this.leds.setSystem(status === "ready" ? "green" : status === "meeting-live" ? "blue" : status === "attention" ? "yellow" : "red");
 
@@ -1513,7 +1764,9 @@ export class StudyBoxAppliance {
   }
 
   private isWithinInitialZoomConnectGrace(now = Date.now()): boolean {
-    if (!this.meetingDesiredLive || this.meetingWasLiveForIntent) return false;
+    // Live ends the "still connecting" grace at once, so the Zoom light turns blue
+    // immediately (it stayed white until something else re-synced the lights).
+    if (!this.meetingDesiredLive || this.meetingWasLiveForIntent || this.meeting.getState().status === "live") return false;
     const requestedAtMs = Date.parse(this.meetingIntentRequestedAt ?? "");
     return Number.isFinite(requestedAtMs)
       && now >= requestedAtMs
@@ -1694,6 +1947,49 @@ function getRootDiskPercent(): number {
   } catch {
     return 0;
   }
+}
+
+/** Reads the Wi-Fi supervisor's status (scripts/studybox-wifi-fallback.sh) and setup progress. */
+/** "Saturday" + "20:00" -> "SAT 8:00 PM" (fits one OLED line). */
+function formatNextMeeting(schedule: MeetingSchedule): string {
+  const [hour, minute] = schedule.time.split(":").map(Number);
+  const day = schedule.dayOfWeek.slice(0, 3).toUpperCase();
+  if (!Number.isFinite(hour) || !Number.isFinite(minute)) return day;
+  const hour12 = hour % 12 === 0 ? 12 : hour % 12;
+  return `${day} ${hour12}:${String(minute).padStart(2, "0")} ${hour < 12 ? "AM" : "PM"}`;
+}
+
+function getWifiSetupState(): Pick<SystemMetrics, "wifiMode" | "wifiSetupMode" | "wifiSsid" | "wifiSetupError" | "wifiSetupPhoneJoined" | "wifiSetupPageOpened"> {
+  let status: { mode?: string; ssid?: string; error?: string } = {};
+  try {
+    status = JSON.parse(readFileSync(process.env.STUDYBOX_WIFI_STATUS_PATH ?? "/run/studybox-wifi/status.json", "utf8"));
+  } catch {
+    return { wifiMode: "unknown", wifiSetupMode: false };
+  }
+  const mode = status.mode === "searching" || status.mode === "setup" || status.mode === "trying" || status.mode === "connected" ? status.mode : "unknown";
+  if (mode !== "setup") return { wifiMode: mode, wifiSetupMode: false, wifiSsid: status.ssid || undefined };
+
+  // Phones on the hotspot show up in the ARP table (readable without root).
+  const subnet = (process.env.STUDYBOX_SETUP_IP ?? "10.42.0.1").split(".").slice(0, 3).join(".") + ".";
+  let phoneJoined = false;
+  try {
+    phoneJoined = readFileSync("/proc/net/arp", "utf8").split("\n").slice(1).some((line) => {
+      const [ip, , flags, , , device] = line.trim().split(/\s+/);
+      return Boolean(ip?.startsWith(subnet) && flags === "0x2" && device === (process.env.STUDYBOX_WIFI_INTERFACE ?? "wlan0"));
+    });
+  } catch { /* no ARP table: stay on step 1 */ }
+  let pageOpened = false;
+  try {
+    pageOpened = (JSON.parse(readFileSync("/run/studybox-wifi/captive-released.json", "utf8")) as unknown[]).length > 0;
+  } catch { /* nobody has opened the setup page yet */ }
+
+  return {
+    wifiMode: mode,
+    wifiSetupMode: true,
+    wifiSetupError: status.error || undefined,
+    wifiSetupPhoneJoined: phoneJoined || pageOpened,
+    wifiSetupPageOpened: pageOpened
+  };
 }
 
 function getWifiConnected(): boolean {

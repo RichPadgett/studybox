@@ -22,6 +22,8 @@ export interface Participant {
   includedInPodcast?: boolean;
   trustedSpeaker?: boolean;
   joinedAt?: string;
+  /** When this person asked for the Zoom link on the StudyBox join page. */
+  requestedAt?: string;
 }
 
 export interface MeetingState {
@@ -39,7 +41,8 @@ export interface MeetingState {
   reconnectAttempt?: number;
   sdkStatus?: string;
   sdkResult?: number;
-  screenSharePolicy?: "all-participants" | "error" | "unknown";
+  /** "pending-host": joined but host is still held elsewhere; StudyBox is reclaiming it. */
+  screenSharePolicy?: "all-participants" | "pending-host" | "error" | "unknown";
   lastEvent?: string;
 }
 
@@ -121,6 +124,20 @@ export interface SystemMetrics {
   cpuPercent: number;
   ssdPercent: number;
   wifiConnected: boolean;
+  /** Wi-Fi supervisor state: "setup" while the StudyBox-Setup hotspot is open. */
+  wifiMode?: "searching" | "setup" | "trying" | "connected" | "unknown";
+  /** True while the StudyBox-Setup hotspot is open. */
+  wifiSetupMode?: boolean;
+  /** Network being joined (trying) or joined (connected). */
+  wifiSsid?: string;
+  /** Why the last network failed to connect, from the Wi-Fi supervisor. */
+  wifiSetupError?: string;
+  /** A phone has joined the setup hotspot (screen moves to step 2). */
+  wifiSetupPhoneJoined?: boolean;
+  /** A phone has opened the setup page (screen moves to step 3). */
+  wifiSetupPageOpened?: boolean;
+  /** Scheduled study shown on the OLED home page, e.g. "SAT 12:00 PM". */
+  nextMeeting?: string;
   temperatureC: number;
 }
 
@@ -192,7 +209,6 @@ export interface MeetingSchedule {
   time: string;
   timezone: string;
   autoStartMeeting: boolean;
-  autoStartRecording: boolean;
 }
 
 export interface MeetingModerationSettings {
@@ -254,7 +270,7 @@ export interface StudyBoxSettings {
   oled: OledSettings;
 }
 
-export type LogSource = "system" | "web" | "button" | "meeting" | "podcast" | "backup" | "hal" | "scheduler" | "zoom-webhook" | "zoom-runner";
+export type LogSource = "system" | "web" | "button" | "meeting" | "podcast" | "backup" | "hal" | "scheduler" | "zoom-webhook" | "zoom-runner" | "calendar-events";
 export type LogLevel = "info" | "warn" | "error";
 export type LogResult = "success" | "failure";
 
@@ -570,6 +586,12 @@ export interface LedController {
   setZoomConnection(state: ZoomLedState): Promise<void>;
   setRecorderState(state: RecorderButtonState): Promise<void>;
   setZoomState(state: ZoomButtonState): Promise<void>;
+  /** Both buttons purple during Wi-Fi setup ("off" hands them back to normal states). */
+  setWifiSetup?(mode: "searching" | "waiting" | "connecting" | "off"): Promise<void>;
+  /** Wi-Fi joined after setup: a short "it worked" flash on both buttons. */
+  flashWifiConnected?(): Promise<void>;
+  /** After Finish: both buttons fade purple until the audio is joined and backed up. */
+  setWrappingUp?(on: boolean): Promise<void>;
 }
 
 export interface AudioDevice {

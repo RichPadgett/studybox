@@ -18,6 +18,8 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cctype>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
@@ -26,6 +28,7 @@
 #include <sys/wait.h>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <unistd.h>
 #include <vector>
@@ -363,7 +366,12 @@ public:
       throw std::runtime_error(sdkErrorMessage("Start meeting", error));
     }
 
-    applyAutomaticMeetingPolicies();
+    // Host-only policies (waiting room, mute on entry, sharing) are applied by
+    // syncState once StudyBox actually holds host. If the meeting was already
+    // started on another device, StudyBox joins as a participant first and
+    // reclaims host; calling host-only controls before that is unsafe.
+    hostPoliciesApplied_ = false;
+    lastHostClaimAttempt_ = std::chrono::steady_clock::time_point{};
 
     MeetingState state = current;
     state.status = "starting";
@@ -544,6 +552,31 @@ public:
       return state;
     }
 
+    ensureSelfAudioLive();
+    if (!ensureHost(state)) {
+      // Not host yet (meeting started on another device): keep reporting who is
+      // in the meeting, but leave host-only controls alone until host is ours.
+      state.screenSharePolicy = "pending-host";
+      state.participants = meetingParticipants();
+      state.waitingRoom.clear();
+      state.raisedHands.clear();
+      for (const Participant& participant : state.participants) {
+        if (participant.status == "raised-hand") {
+          state.raisedHands.push_back(participant);
+        }
+      }
+      return state;
+    }
+
+    if (!hostPoliciesApplied_) {
+      try {
+        applyAutomaticMeetingPolicies();
+      } catch (const std::exception&) {
+        // Best effort: sharing and admitting below matter more.
+      }
+      hostPoliciesApplied_ = true;
+    }
+
     try {
       applyParticipantScreenSharePolicy();
       state.screenSharePolicy = "all-participants";
@@ -577,6 +610,106 @@ public:
     return state;
   }
 
+  /**
+   * True when StudyBox holds host. Otherwise asks Zoom for host back, at most
+   * every 10 seconds: first as the meeting's original host (StudyBox starts
+   * with the host account's ZAK), then with STUDYBOX_ZOOM_HOST_KEY if set.
+   */
+  bool ensureHost(MeetingState& state) {
+    auto* participants = meetingService_->GetMeetingParticipantsController();
+    if (!participants) return false;
+    IUserInfo* self = participants->GetMySelfUser();
+    if (self && self->IsHost()) {
+      if (hostClaimPending_) {
+        hostClaimPending_ = false;
+        state.lastEvent = "StudyBox took host in Zoom";
+      }
+      return true;
+    }
+
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastHostClaimAttempt_ < std::chrono::seconds(10)) return false;
+    lastHostClaimAttempt_ = now;
+    hostClaimPending_ = true;
+
+    bool canReclaim = false;
+    if (participants->CanReclaimHost(canReclaim) == SDKERR_SUCCESS && canReclaim) {
+      const SDKError reclaimError = participants->ReclaimHost();
+      if (reclaimError == SDKERR_SUCCESS) {
+        state.lastEvent = "Zoom connected; StudyBox is reclaiming host";
+        return false;
+      }
+      state.lastEvent = sdkErrorMessage("Reclaim host", reclaimError);
+    } else {
+      state.lastEvent = "Zoom connected; StudyBox is not host and cannot reclaim it as the original host";
+    }
+
+    const char* hostKey = std::getenv("STUDYBOX_ZOOM_HOST_KEY");
+    if (hostKey && *hostKey) {
+      const SDKError keyError = participants->ReclaimHostByHostKey(hostKey);
+      state.lastEvent = keyError == SDKERR_SUCCESS
+        ? "Zoom connected; StudyBox is claiming host with the host key"
+        : sdkErrorMessage("Claim host with host key", keyError);
+    }
+    return false;
+  }
+
+  /**
+   * StudyBox's microphone is the room audio for everyone in Zoom: keep it
+   * connected (VoIP) and unmuted. Checked on every sync, so a mute from any
+   * source (host policy, another device on the account) is undone.
+   */
+  void ensureSelfAudioLive() {
+    ensureRoomMicSelected();
+    auto* participants = meetingService_->GetMeetingParticipantsController();
+    auto* audio = meetingService_->GetMeetingAudioController();
+    if (!participants || !audio) return;
+    IUserInfo* self = participants->GetMySelfUser();
+    if (!self) return;
+    if (self->GetAudioJoinType() == AUDIOTYPE_NONE) {
+      audio->JoinVoip();
+      return;
+    }
+    if (self->IsAudioMuted()) {
+      audio->UnMuteAudio(self->GetUserID());
+    }
+  }
+
+  /**
+   * Zoom picks a microphone when it joins audio and keeps it. If the DJI
+   * receiver is plugged in after the meeting started (still in its case at the
+   * scheduled start), Zoom would stay on the silent placeholder input. Look for
+   * it every few seconds and switch to it as soon as it appears.
+   */
+  void ensureRoomMicSelected() {
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastMicCheck_ < std::chrono::seconds(3)) return;
+    lastMicCheck_ = now;
+    if (!settingService_) return;
+    IAudioSettingContext* audioSettings = settingService_->GetAudioSettings();
+    if (!audioSettings) return;
+    IList<IMicInfo*>* mics = audioSettings->GetMicList();
+    if (!mics) return;
+
+    const char* configured = std::getenv("STUDYBOX_ZOOM_MIC_PATTERN");
+    std::string pattern = configured && *configured ? configured : "DJI";
+    for (char& c : pattern) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+
+    for (int index = 0; index < mics->GetCount(); ++index) {
+      IMicInfo* mic = mics->GetItem(index);
+      if (!mic || !mic->GetDeviceName() || !mic->GetDeviceId()) continue;
+      std::string name = mic->GetDeviceName();
+      std::string lowered = name;
+      for (char& c : lowered) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (lowered.find(pattern) == std::string::npos) continue;
+      if (!mic->IsSelectedDevice()) {
+        const SDKError selectError = audioSettings->SelectMic(mic->GetDeviceId(), mic->GetDeviceName());
+        std::fprintf(stderr, "studybox-zoom-runner: switching Zoom microphone to %s (%d)\n", name.c_str(), static_cast<int>(selectError));
+      }
+      return;
+    }
+  }
+
   void applyAutomaticMeetingPolicies() {
     auto* waitingRoom = meetingService_->GetMeetingWaitingRoomController();
     if (waitingRoom && waitingRoom->IsSupportWaitingRoom()) {
@@ -593,10 +726,9 @@ public:
         throw std::runtime_error(sdkErrorMessage("Enable mute on entry", muteOnEntryError));
       }
 
-      const SDKError muteAllError = audio->MuteAudio(0, false);
-      if (muteAllError != SDKERR_SUCCESS) {
-        throw std::runtime_error(sdkErrorMessage("Mute all participants", muteAllError));
-      }
+      // No "mute all" here: MuteAudio(0) also silenced StudyBox itself (its mic is
+      // the room audio for Zoom) and, after a mid-meeting host reclaim, would cut
+      // off whoever is talking. Mute-on-entry above covers latecomers.
     }
 
   }
@@ -703,6 +835,7 @@ private:
   IAuthService* authService_ = nullptr;
   IMeetingService* meetingService_ = nullptr;
   ISettingService* settingService_ = nullptr;
+  std::chrono::steady_clock::time_point lastMicCheck_{};
   AuthEvents authEvents_;
   MeetingEvents meetingEvents_;
   RecordingEvents recordingEvents_;
@@ -714,6 +847,9 @@ private:
   unsigned int shareSourceId_ = 0;
   bool shareActive_ = false;
   bool zoomRecordingActive_ = false;
+  bool hostPoliciesApplied_ = false;
+  bool hostClaimPending_ = false;
+  std::chrono::steady_clock::time_point lastHostClaimAttempt_{};
 
   void subscribeToShare(unsigned int sourceId) {
     if (!sourceId) {

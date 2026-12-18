@@ -11,8 +11,7 @@ export const defaultSettings: StudyBoxSettings = {
     dayOfWeek: "Saturday",
     time: "11:00",
     timezone: "America/Chicago",
-    autoStartMeeting: true,
-    autoStartRecording: true
+    autoStartMeeting: true
   },
   moderation: {
     mode: "moderated",

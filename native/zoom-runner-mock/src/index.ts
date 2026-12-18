@@ -7,7 +7,7 @@ const initialWaitingRoom: Participant[] = [];
 
 let state: MeetingState = {
   status: "idle",
-  title: "Weekly & Appointed Assembly's",
+  title: "Weekly Bible Study",
   moderationMode: "moderated",
   participants: [],
   lobbyRequests: [],
