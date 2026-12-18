@@ -1032,38 +1032,70 @@ function titleDownloadFileName(title: string, assetKind: RecordingAssetKind, ori
   return `${slug}-${assetKind}.${extension}`;
 }
 
+/**
+ * Joins the recorded segments into one WAV for the podcast. Capture stays stereo so
+ * both DJI transmitters are recorded (TX1 left = main podcast mic, TX2 right = Zoom
+ * extra/backup), but only the first channel is kept in the final file.
+ * Set STUDYBOX_RECORDING_KEEP_STEREO=true to keep every channel.
+ */
 async function mergeWavSegments(segmentPaths: string[], outputPath: string): Promise<void> {
   if (segmentPaths.length === 0) return;
   const chunks = await Promise.all(segmentPaths.map(inspectWavDataChunk));
-  const first = await open(segmentPaths[0], "r");
-  const header = Buffer.alloc(chunks[0].dataStart);
-  try {
-    await first.read(header, 0, header.length, 0);
-  } finally {
-    await first.close();
+  const format = chunks[0].format;
+  if (chunks.some((chunk) => chunk.format.channels !== format.channels || chunk.format.blockAlign !== format.blockAlign)) {
+    throw new Error("Audio segments do not share one WAV format");
   }
-  const dataSize = chunks.reduce((total, chunk) => total + chunk.dataSize, 0);
+  const keepAll = process.env.STUDYBOX_RECORDING_KEEP_STEREO === "true" || format.channels <= 1;
+  const inFrame = format.blockAlign;
+  const outFrame = keepAll ? inFrame : inFrame / format.channels;
+  if (!keepAll && !Number.isInteger(outFrame)) throw new Error("Audio segment WAV format has an unexpected frame size");
+
+  const dataSize = chunks.reduce((total, chunk) => total + Math.floor(chunk.dataSize / inFrame) * outFrame, 0);
+  const header = Buffer.alloc(44);
   if (dataSize > 0xffffffff - header.length) throw new Error("Merged WAV exceeds the RIFF size limit");
+  header.write("RIFF", 0, "ascii");
   header.writeUInt32LE(header.length + dataSize - 8, 4);
-  header.writeUInt32LE(dataSize, chunks[0].dataStart - 4);
+  header.write("WAVE", 8, "ascii");
+  header.write("fmt ", 12, "ascii");
+  header.writeUInt32LE(16, 16);
+  header.writeUInt16LE(format.audioFormat, 20);
+  header.writeUInt16LE(keepAll ? format.channels : 1, 22);
+  header.writeUInt32LE(format.sampleRate, 24);
+  header.writeUInt32LE(format.sampleRate * outFrame, 28);
+  header.writeUInt16LE(outFrame, 32);
+  header.writeUInt16LE(format.bitsPerSample, 34);
+  header.write("data", 36, "ascii");
+  header.writeUInt32LE(dataSize, 40);
 
   const temporaryPath = `${outputPath}.merging-${process.pid}`;
   const output = await open(temporaryPath, "w");
-  const buffer = Buffer.alloc(1024 * 1024);
+  const buffer = Buffer.alloc(inFrame * 256 * 1024);
+  const firstChannel = keepAll ? buffer : Buffer.alloc((buffer.length / inFrame) * outFrame);
   try {
     await output.write(header);
     for (let index = 0; index < segmentPaths.length; index += 1) {
       const input = await open(segmentPaths[index], "r");
       let position = chunks[index].dataStart;
-      let remaining = chunks[index].dataSize;
+      // A segment cut short by a crash can end mid-frame; drop that partial frame.
+      let remaining = Math.floor(chunks[index].dataSize / inFrame) * inFrame;
       try {
         while (remaining > 0) {
           const length = Math.min(buffer.length, remaining);
           const { bytesRead } = await input.read(buffer, 0, length, position);
           if (!bytesRead) throw new Error(`Unexpected end of WAV segment: ${segmentPaths[index]}`);
-          await output.write(buffer, 0, bytesRead);
-          position += bytesRead;
-          remaining -= bytesRead;
+          const usable = bytesRead - (bytesRead % inFrame);
+          if (!usable) continue;
+          if (keepAll) {
+            await output.write(buffer, 0, usable);
+          } else {
+            const frames = usable / inFrame;
+            for (let frame = 0; frame < frames; frame += 1) {
+              buffer.copy(firstChannel, frame * outFrame, frame * inFrame, frame * inFrame + outFrame);
+            }
+            await output.write(firstChannel, 0, frames * outFrame);
+          }
+          position += usable;
+          remaining -= usable;
         }
       } finally {
         await input.close();
@@ -1079,7 +1111,15 @@ async function mergeWavSegments(segmentPaths: string[], outputPath: string): Pro
   await rename(temporaryPath, outputPath);
 }
 
-async function inspectWavDataChunk(path: string): Promise<{ dataStart: number; dataSize: number; byteRate: number }> {
+interface WavFormat {
+  audioFormat: number;
+  channels: number;
+  sampleRate: number;
+  blockAlign: number;
+  bitsPerSample: number;
+}
+
+async function inspectWavDataChunk(path: string): Promise<{ dataStart: number; dataSize: number; byteRate: number; format: WavFormat }> {
   const input = await open(path, "r");
   try {
     const info = await input.stat();
@@ -1091,20 +1131,30 @@ async function inspectWavDataChunk(path: string): Promise<{ dataStart: number; d
     }
     let offset = 12;
     let byteRate = 0;
+    let format: WavFormat | undefined;
     const chunkHeader = Buffer.alloc(8);
     while (offset + 8 <= info.size) {
       if ((await input.read(chunkHeader, 0, 8, offset)).bytesRead !== 8) break;
       const chunkSize = chunkHeader.readUInt32LE(4);
       const dataStart = offset + 8;
       if (chunkHeader.toString("ascii", 0, 4) === "fmt " && chunkSize >= 12) {
-        const format = Buffer.alloc(Math.min(chunkSize, 16));
-        if ((await input.read(format, 0, format.length, dataStart)).bytesRead === format.length) {
-          byteRate = format.readUInt32LE(8);
+        const fmt = Buffer.alloc(Math.min(chunkSize, 16));
+        if ((await input.read(fmt, 0, fmt.length, dataStart)).bytesRead === fmt.length) {
+          byteRate = fmt.readUInt32LE(8);
+          if (fmt.length >= 16) {
+            format = {
+              audioFormat: fmt.readUInt16LE(0),
+              channels: fmt.readUInt16LE(2),
+              sampleRate: fmt.readUInt32LE(4),
+              blockAlign: fmt.readUInt16LE(12),
+              bitsPerSample: fmt.readUInt16LE(14)
+            };
+          }
         }
       }
       if (chunkHeader.toString("ascii", 0, 4) === "data") {
-        if (!byteRate) throw new Error("Audio segment WAV format has no byte rate");
-        return { dataStart, dataSize: Math.min(chunkSize, info.size - dataStart), byteRate };
+        if (!byteRate || !format?.blockAlign) throw new Error("Audio segment WAV format has no byte rate");
+        return { dataStart, dataSize: Math.min(chunkSize, info.size - dataStart), byteRate, format };
       }
       offset = dataStart + chunkSize + (chunkSize % 2);
     }

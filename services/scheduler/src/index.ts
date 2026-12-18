@@ -5,8 +5,7 @@ export class MockSchedulerService implements SchedulerService {
     dayOfWeek: "Saturday",
     time: "11:00",
     timezone: "America/Chicago",
-    autoStartMeeting: true,
-    autoStartRecording: true
+    autoStartMeeting: true
   };
 
   getSchedule(): MeetingSchedule {
