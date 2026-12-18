@@ -28,10 +28,14 @@ const opt = (name) => (args.includes(name) ? args[args.indexOf(name) + 1] : unde
 const dryRun = flag("--dry-run");
 const only = opt("--only");
 const limit = Number(opt("--limit") ?? Infinity);
+const republish = opt("--republish");          // re-send teachings whose file name contains this text
+const allowNoDescription = flag("--allow-no-description");
 
 const audioDir = opt("--audio-dir") ?? join(homedir(), "Downloads", "Church of the Word - pre-2026");
 const textDir = opt("--transcripts") ?? join(root, "data", "cotw-transcripts");
 const statePath = join(root, "data", "cotw-publish-state.json");
+const held = new Set((await readFile(join(root, "data", "cotw-publish-hold.txt"), "utf8").catch(() => "")).split("\n").map((l) => l.trim()).filter((l) => l && !l.startsWith("#")));
+const descriptions = await loadDescriptions(join(root, "data", "cotw-descriptions"));
 const credDir = join(homedir(), ".studybox-cloud");
 const cloudSyncUrl = opt("--sync-url") ?? "https://enochscalendar.com/api/library/sync";
 const CHUNK_SECONDS = 300;
@@ -67,7 +71,10 @@ for (const entry of entries) {
   if (done >= limit) break;
   if (only && !entry.file.toLowerCase().includes(only.toLowerCase())) continue;
   const recordingId = `archive-${createHash("sha1").update(entry.file).digest("hex").slice(0, 16)}`;
-  if (state.documents[recordingId]) continue;
+  if (state.documents[recordingId] && !(republish && entry.file.toLowerCase().includes(republish.toLowerCase()))) continue;
+  if (held.has(entry.file)) { console.log(`HOLD (listed in data/cotw-publish-hold.txt): ${entry.file}`); continue; }
+  const description = descriptions.get(entry.file) ?? null;
+  if (!description && !allowNoDescription) { console.log(`skip (no description yet): ${entry.file}`); continue; }
   try {
     const audioPath = join(audioDir, entry.file);
     const info = await stat(audioPath);
@@ -84,7 +91,7 @@ for (const entry of entries) {
     const durationSeconds = Math.round(chunks.at(-1).endSeconds ?? await mediaDuration(audioPath));
     const document = {
       recordingId, recordingUuid: randomUUID(), sourceFileUuid: randomUUID(), sourceFileSha256: sha256, sourceFileName: entry.file,
-      title: entry.title, description: null, fullTextPath: "", chunks, markers: [], status: "completed",
+      title: entry.title, description, fullTextPath: "", chunks, markers: [], status: "completed",
       recordedAt, createdAt: now, updatedAt: now, audioAsset
     };
     const recording = { id: recordingId, title: entry.title, startedAt: recordedAt, durationSeconds, assets: [audioAsset] };
@@ -99,6 +106,16 @@ for (const entry of entries) {
   }
 }
 console.log(`${dryRun ? "dry-run " : ""}done: ${done}, failed: ${failed}, remaining unpublished: ${entries.filter((e) => !state.documents[`archive-${createHash("sha1").update(e.file).digest("hex").slice(0, 16)}`]).length}`);
+
+async function loadDescriptions(dir) {
+  const map = new Map();
+  const { readdir } = await import("node:fs/promises");
+  for (const name of (await readdir(dir).catch(() => [])).filter((n) => n.endsWith(".json") && !n.startsWith("todo-"))) {
+    const part = JSON.parse(await readFile(join(dir, name), "utf8"));
+    for (const [file, text] of Object.entries(part)) if (typeof text === "string" && text.trim()) map.set(file, text.trim());
+  }
+  return map;
+}
 
 function buildChunks(recordingId, srt) {
   const cues = [];
