@@ -7,6 +7,7 @@ import type {
   Recording,
   TranscriptChunk,
   TranscriptDocument,
+  TranscriptDocumentPage,
   TranscriptEntity,
   TranscriptEntityOccurrence,
   TranscriptEntityRelationship,
@@ -145,6 +146,37 @@ export class TranscriptLibraryService {
         error: document.error
       })),
       lastEvent: this.state.jobs[0]?.error ?? this.state.jobs[0]?.status
+    };
+  }
+
+  /** One page of list metadata (no chunk text), newest first, for paging back through history. */
+  listDocuments(offset = 0, limit = 25): TranscriptDocumentPage {
+    const safeLimit = Math.min(Math.max(Math.floor(limit) || 25, 1), 100);
+    const safeOffset = Math.max(Math.floor(offset) || 0, 0);
+    const time = (document: TranscriptDocument) => Date.parse(document.recordedAt ?? document.createdAt) || 0;
+    const sorted = [...this.state.documents].sort((a, b) => time(b) - time(a) || b.recordingId.localeCompare(a.recordingId));
+    return {
+      total: sorted.length,
+      offset: safeOffset,
+      limit: safeLimit,
+      documents: sorted.slice(safeOffset, safeOffset + safeLimit).map((document) => ({
+        recordingId: document.recordingId,
+        recordingUuid: document.recordingUuid,
+        sourceFileUuid: document.sourceFileUuid,
+        sourceFileSha256: document.sourceFileSha256,
+        sourceFileName: document.sourceFileName,
+        title: document.title,
+        description: document.description,
+        fullTextPath: document.fullTextPath,
+        chunks: [],
+        chunkCount: document.chunks.length,
+        markers: [],
+        status: document.status,
+        recordedAt: document.recordedAt,
+        createdAt: document.createdAt,
+        updatedAt: document.updatedAt,
+        error: document.error
+      }))
     };
   }
 

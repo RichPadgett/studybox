@@ -28,7 +28,7 @@ import {
   Users
 } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
-import { ApiError, connectWifi, getWifiStatus, createLibraryShare, downloadRecordingAsset, getLibraryPublicationStatus, getPublicLibraryAudio, getPublicLibraryDocument, getPublicLibraryShare, getPublicLibraryShareAudio, getSnapshot, getTranscript, getTranscriptAudio, loginAdmin, pollZoomDeviceToken, postAction, publishLibraryRecording, refreshZoomToken, requestMeetingJoin, saveLibraryTitle, saveSettings, scanWifiNetworks, searchPublicLibrary, searchTranscriptLibrary, setAdminToken, setDashboardViewerId, startZoomDeviceAuthorization, validateAdminSession } from "./api.js";
+import { ApiError, connectWifi, getWifiStatus, createLibraryShare, downloadRecordingAsset, getLibraryPublicationStatus, getLibraryPage, getPublicLibraryAudio, getPublicLibraryDocument, getPublicLibraryShare, getPublicLibraryShareAudio, getSnapshot, getTranscript, getTranscriptAudio, loginAdmin, pollZoomDeviceToken, postAction, publishLibraryRecording, refreshZoomToken, requestMeetingJoin, saveLibraryTitle, saveSettings, scanWifiNetworks, searchPublicLibrary, searchTranscriptLibrary, setAdminToken, setDashboardViewerId, startZoomDeviceAuthorization, validateAdminSession } from "./api.js";
 
 const primaryNavItems = [
   { id: "dashboard", label: "Dashboard", icon: Gauge },
@@ -659,6 +659,21 @@ function TranscriptLibrary({ snapshot, adminUnlocked, setError, lockAdmin }: { s
   const [selectedId, setSelectedId] = useState<string>();
   const [selected, setSelected] = useState<{ document: TranscriptDocument; fullText?: string; recording?: Recording }>();
   const [loadingDocument, setLoadingDocument] = useState(false);
+  const [page, setPage] = useState(0);
+  const [pageData, setPageData] = useState<{ total: number; documents: TranscriptDocument[] }>();
+  const [pageLoading, setPageLoading] = useState(false);
+  const newestUpdate = snapshot.library.documents[0]?.updatedAt;
+
+  useEffect(() => {
+    if (!adminUnlocked) { setPageData(undefined); return; }
+    let cancelled = false;
+    setPageLoading(true);
+    getLibraryPage(page * LIBRARY_PAGE_SIZE, LIBRARY_PAGE_SIZE)
+      .then((result) => { if (!cancelled) setPageData({ total: result.total, documents: result.documents }); })
+      .catch((caught) => { if (!cancelled) setError(caught instanceof Error ? caught.message : "Could not load the library page"); })
+      .finally(() => { if (!cancelled) setPageLoading(false); });
+    return () => { cancelled = true; };
+  }, [page, adminUnlocked, newestUpdate]);
 
   async function openDocument(recordingId: string) {
     if (!adminUnlocked) { setError("Enter the admin PIN before opening a transcript."); return; }
@@ -702,7 +717,7 @@ function TranscriptLibrary({ snapshot, adminUnlocked, setError, lockAdmin }: { s
   return (
     <div className="stack">
       <div className="metricGrid">
-        <Metric label="Documents" value={String(snapshot.library.documents.length)} detail="archived transcripts" />
+        <Metric label="Documents" value={String(pageData?.total ?? snapshot.library.documents.length)} detail="archived transcripts" />
       </div>
       <Panel title="Search Bible Studies">
         <form onSubmit={(event) => { event.preventDefault(); void search(); }} style={{ display: "flex", gap: 10 }}>
@@ -721,18 +736,46 @@ function TranscriptLibrary({ snapshot, adminUnlocked, setError, lockAdmin }: { s
             ))}
         </div>
       </Panel>}
-      <Panel title="Recent transcripts">
+      <Panel title={pageData ? "Transcripts" : "Recent transcripts"}>
         <div className="libraryRecentList">
-          {snapshot.library.documents.length === 0
-            ? <div className="mutedText">No transcripts have been archived yet.</div>
-            : sortTranscriptDocuments(snapshot.library.documents, snapshot.podcast.recordings).slice(0, 20).map((document) => (
+          {(() => {
+            const docs = pageData ? pageData.documents : sortTranscriptDocuments(snapshot.library.documents, snapshot.podcast.recordings).slice(0, 20);
+            if (docs.length === 0) return <div className="mutedText">{pageLoading ? "Loading..." : "No transcripts have been archived yet."}</div>;
+            return docs.map((document) => (
               <button key={document.recordingId} className="libraryRecentItem" onClick={() => void openDocument(document.recordingId)}>
                 <span>{transcriptDisplayTitle(document, snapshot.podcast.recordings)}</span>
                 <span>{document.recordedAt ? formatReaderDate(document.recordedAt) : `${document.chunkCount ?? document.chunks.length} sections`}</span>
               </button>
-            ))}
+            ));
+          })()}
         </div>
+        {pageData
+          ? <LibraryPager page={page} total={pageData.total} loading={pageLoading} onPage={setPage} />
+          : <div className="mutedText" style={{ marginTop: 10 }}>Enter the admin PIN to browse older transcripts.</div>}
       </Panel>
+    </div>
+  );
+}
+
+const LIBRARY_PAGE_SIZE = 25;
+
+function LibraryPager({ page, total, loading, onPage }: { page: number; total: number; loading: boolean; onPage: (page: number) => void }) {
+  const pages = Math.max(Math.ceil(total / LIBRARY_PAGE_SIZE), 1);
+  const [jump, setJump] = useState("");
+  const first = total === 0 ? 0 : page * LIBRARY_PAGE_SIZE + 1;
+  const last = Math.min((page + 1) * LIBRARY_PAGE_SIZE, total);
+  const go = (next: number) => onPage(Math.min(Math.max(next, 0), pages - 1));
+  return (
+    <div className="libraryPager" style={{ display: "flex", flexWrap: "wrap", gap: 8, alignItems: "center", marginTop: 12 }}>
+      <button className="command" type="button" onClick={() => go(0)} disabled={page === 0 || loading}>« Newest</button>
+      <button className="command" type="button" onClick={() => go(page - 1)} disabled={page === 0 || loading}>‹ Newer</button>
+      <span className="mutedText">{first}–{last} of {total} · page {page + 1} of {pages}</span>
+      <button className="command" type="button" onClick={() => go(page + 1)} disabled={page >= pages - 1 || loading}>Older ›</button>
+      <button className="command" type="button" onClick={() => go(pages - 1)} disabled={page >= pages - 1 || loading}>Oldest »</button>
+      <form style={{ display: "flex", gap: 6 }} onSubmit={(event) => { event.preventDefault(); const n = Number(jump); if (Number.isFinite(n) && n >= 1) go(Math.floor(n) - 1); setJump(""); }}>
+        <input value={jump} onChange={(event) => setJump(event.target.value)} inputMode="numeric" placeholder="Go to page" style={{ width: 90 }} />
+        <button className="command" type="submit" disabled={loading}>Go</button>
+      </form>
     </div>
   );
 }
@@ -786,6 +829,19 @@ function PublicLibraryPage({ snapshot }: { snapshot: StudyBoxSnapshot }) {
   const [results, setResults] = useState<TranscriptSearchResult[]>([]);
   const [selectedId, setSelectedId] = useState<string>();
   const [searching, setSearching] = useState(false);
+  const [page, setPage] = useState(0);
+  const [pageData, setPageData] = useState<{ total: number; documents: TranscriptDocument[] }>();
+  const [pageLoading, setPageLoading] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    setPageLoading(true);
+    getLibraryPage(page * LIBRARY_PAGE_SIZE, LIBRARY_PAGE_SIZE, true)
+      .then((result) => { if (!cancelled) setPageData({ total: result.total, documents: result.documents }); })
+      .catch(() => { if (!cancelled) setPageData(undefined); })
+      .finally(() => { if (!cancelled) setPageLoading(false); });
+    return () => { cancelled = true; };
+  }, [page]);
 
   async function search() {
     if (!query.trim()) { setResults([]); return; }
@@ -809,7 +865,7 @@ function PublicLibraryPage({ snapshot }: { snapshot: StudyBoxSnapshot }) {
         <button type="submit" disabled={searching}>{searching ? "Searching..." : "Search"}</button>
       </form>
       {results.length > 0 && <section className="publicLibraryResults"><div className="readerSectionLabel">Search results</div>{results.map((result, index) => { const document = snapshot.library.documents.find((candidate) => candidate.recordingId === result.recordingId); const resultTitle = isUsableTranscriptTitle(result.recordingTitle) ? result.recordingTitle : undefined; return <button className="publicLibraryItem" key={`${result.recordingId}-${index}`} onClick={() => setSelectedId(result.recordingId)}><strong>{document ? transcriptDisplayTitle(document, snapshot.podcast.recordings) : resultTitle ?? "Study transcript"}</strong><span>{result.timestampLabel}</span><p>{result.snippet}</p></button>; })}</section>}
-      <section className="publicLibraryResults"><div className="readerSectionLabel">Recent studies</div>{snapshot.library.documents.length === 0 ? <p className="mutedText">No transcripts are available yet.</p> : sortTranscriptDocuments(snapshot.library.documents, snapshot.podcast.recordings).map((document) => <button className="publicLibraryItem" key={document.recordingId} onClick={() => setSelectedId(document.recordingId)}><strong>{transcriptDisplayTitle(document, snapshot.podcast.recordings)}</strong><span>{document.recordedAt ? formatReaderDate(document.recordedAt) : `${document.chunkCount ?? document.chunks.length} timed sections`}</span><p>{document.description ?? "Open transcript"}</p></button>)}</section>
+      <section className="publicLibraryResults"><div className="readerSectionLabel">{pageData ? "Studies" : "Recent studies"}</div>{(pageData ? pageData.documents : snapshot.library.documents).length === 0 ? <p className="mutedText">{pageLoading ? "Loading..." : "No transcripts are available yet."}</p> : (pageData ? pageData.documents : sortTranscriptDocuments(snapshot.library.documents, snapshot.podcast.recordings)).map((document) => <button className="publicLibraryItem" key={document.recordingId} onClick={() => setSelectedId(document.recordingId)}><strong>{transcriptDisplayTitle(document, snapshot.podcast.recordings)}</strong><span>{document.recordedAt ? formatReaderDate(document.recordedAt) : `${document.chunkCount ?? document.chunks.length} timed sections`}</span><p>{document.description ?? "Open transcript"}</p></button>)}{pageData && <LibraryPager page={page} total={pageData.total} loading={pageLoading} onPage={setPage} />}</section>
     </main>
   );
 }

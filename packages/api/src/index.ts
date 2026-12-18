@@ -510,6 +510,10 @@ app.get("/api/library", requireAdmin, (_request, response) => {
   response.json(appliance.library.getState());
 });
 
+app.get("/api/library/documents", requireAdmin, (request, response) => {
+  response.json(appliance.library.listDocuments(Number(request.query.offset ?? 0), Number(request.query.limit ?? 25)));
+});
+
 app.get("/api/library/export", requireAdmin, (_request, response) => {
   response.json({ documents: appliance.library.getAllDocuments() });
 });
@@ -529,6 +533,10 @@ app.get("/api/library/search", requireAdmin, async (request, response, next) => 
 
 app.get("/api/library/public", (_request, response) => {
   response.json({ documents: appliance.library.getState().documents });
+});
+
+app.get("/api/library/public/documents", (request, response) => {
+  response.json(appliance.library.listDocuments(Number(request.query.offset ?? 0), Number(request.query.limit ?? 25)));
 });
 
 app.get("/api/library/public/search", async (request, response, next) => {

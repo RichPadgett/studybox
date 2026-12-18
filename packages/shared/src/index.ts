@@ -408,6 +408,13 @@ export interface TranscriptLibraryState {
   lastEvent?: string;
 }
 
+export interface TranscriptDocumentPage {
+  total: number;
+  offset: number;
+  limit: number;
+  documents: TranscriptDocument[];
+}
+
 export interface TranscriptSearchResult {
   recordingId: string;
   recordingTitle: string;

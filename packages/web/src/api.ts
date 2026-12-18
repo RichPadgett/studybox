@@ -1,4 +1,4 @@
-import type { AdminSession, Participant, RecordingAssetKind, StudyBoxSettings, StudyBoxSnapshot, TranscriptDocument, TranscriptSearchResult, WifiNetwork, ZoomDeviceAuthorization, ZoomOAuthStatus } from "@studybox/shared";
+import type { AdminSession, Participant, RecordingAssetKind, StudyBoxSettings, StudyBoxSnapshot, TranscriptDocument, TranscriptDocumentPage, TranscriptSearchResult, WifiNetwork, ZoomDeviceAuthorization, ZoomOAuthStatus } from "@studybox/shared";
 
 let adminToken: string | undefined;
 
@@ -39,6 +39,10 @@ export async function getSnapshot(): Promise<StudyBoxSnapshot> {
 
 export async function searchTranscriptLibrary(query: string): Promise<TranscriptSearchResult[]> {
   return request<TranscriptSearchResult[]>(`/api/library/search?q=${encodeURIComponent(query)}`);
+}
+
+export async function getLibraryPage(offset: number, limit: number, publicList = false): Promise<TranscriptDocumentPage> {
+  return request<TranscriptDocumentPage>(`/api/library/${publicList ? "public/" : ""}documents?offset=${offset}&limit=${limit}`);
 }
 
 export async function getTranscript(recordingId: string): Promise<{ document: TranscriptDocument; fullText?: string }> {
