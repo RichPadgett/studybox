@@ -24,3 +24,6 @@ services/*/*.js
 services/*/*.js.map
 services/*/*.d.ts
 native/zoom-runner/build*/
+
+# Admin PIN file for scripts/publish-library.sh
+.studybox-admin-pin
