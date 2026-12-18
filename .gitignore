@@ -14,3 +14,13 @@ native/zoom-runner/build-sdk/
 __pycache__/
 *.pyc
 scripts/.spotify-auth.json
+
+# Compiled output and Mac resource-fork junk
+._*
+packages/*/*.js
+packages/*/*.js.map
+packages/*/*.d.ts
+services/*/*.js
+services/*/*.js.map
+services/*/*.d.ts
+native/zoom-runner/build*/
