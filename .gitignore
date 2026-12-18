@@ -27,3 +27,5 @@ native/zoom-runner/build*/
 
 # Admin PIN file for scripts/publish-library.sh
 .studybox-admin-pin
+
+# Local cloud credentials live in ~/.studybox-cloud (outside the repo)
