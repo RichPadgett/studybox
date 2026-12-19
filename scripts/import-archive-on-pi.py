@@ -8,6 +8,12 @@ bundle = json.load(open(sys.argv[1])); apply = "--apply" in sys.argv
 db = sqlite3.connect(DB)
 have = {r[0] for r in db.execute("select recording_id from documents")}
 todo = [d for d in bundle["documents"] if d["recordingId"] not in have]
+if "--refresh-text" in sys.argv:
+    n = 0
+    for d in bundle["documents"]:
+        if d["recordingId"] in have:
+            open(f"{LIB}/{d['recordingId']}/transcript.txt", "w", encoding="utf8").write(d["transcript"]); n += 1
+    print("rewrote transcript.txt for", n, "documents"); sys.exit(0)
 print(f"bundle {len(bundle['documents'])}, already in library {len(bundle['documents'])-len(todo)}, to import {len(todo)}")
 if not apply: print("dry run; pass --apply to write"); sys.exit(0)
 backup = f"{DB}.bak-{time.strftime('%Y%m%d%H%M%S')}"; shutil.copy2(DB, backup); print("backup:", backup)

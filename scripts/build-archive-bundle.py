@@ -26,14 +26,19 @@ def chunks(rid, srt):
             out.append(cur)
         cur["text"] = (cur["text"] + " " + text).strip(); cur["endSeconds"] = b
     return out
+def stamp(sec):
+    t = int(sec); h, m, x = t // 3600, (t % 3600) // 60, t % 60
+    return f"{h}:{m:02d}:{x:02d}" if h else f"{m}:{x:02d}"
 docs = []
 for rid, d in sorted(state.items(), key=lambda kv: kv[1]["date"]):
     base = os.path.splitext(d["file"])[0]
     txt = open(f"{root}/data/cotw-transcripts/{base}.txt", encoding="utf8").read()
     srt = open(f"{root}/data/cotw-transcripts/srt/{base}.srt", encoding="utf8").read()
     assert rid == "archive-" + hashlib.sha1(d["file"].encode()).hexdigest()[:16]
+    ch = chunks(rid, srt)
+    txt = "\n".join(f"[{stamp(c['startSeconds'])}]\n{c['text']}" for c in ch)  # reader format: [M:SS] then text
     docs.append({"recordingId": rid, "title": d["title"], "description": desc.get(d["file"]), "date": d["date"],
                  "recordedAt": f"{d['date']}T12:00:00.000Z", "sourceFileSha256": d["audioAsset"]["archiveSha256"],
-                 "transcript": txt, "chunks": chunks(rid, srt)})
+                 "transcript": txt, "chunks": ch})
 json.dump({"documents": docs}, open(f"{root}/data/cotw-archive-bundle.json", "w"), ensure_ascii=False)
 print(len(docs), "documents,", sum(len(x["chunks"]) for x in docs), "chunks")
