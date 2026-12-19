@@ -56,6 +56,23 @@ app.use(express.json({
   }
 }));
 
+// Stream a file safely: a missing file, a directory (empty audio name) or a read error must never crash the API.
+function pipeFile(filePath: string, response: import("express").Response): void {
+  const fail = () => {
+    if (!response.headersSent) {
+      response.removeHeader("Content-Length");
+      response.removeHeader("Content-Disposition");
+      response.status(404).json({ error: "File not available on this device" });
+    } else response.destroy();
+  };
+  stat(filePath).then((info) => {
+    if (!info.isFile()) return fail();
+    const stream = createReadStream(filePath);
+    stream.on("error", fail);
+    stream.pipe(response);
+  }).catch(fail);
+}
+
 app.get("/api/snapshot", async (request, response, next) => {
   try {
     await appliance.syncMeetingState();
@@ -417,7 +434,7 @@ app.get("/api/podcast/recordings/:recordingId/download", requireAdmin, async (re
         .setHeader("Content-Type", recordingFile.mimeType)
         .setHeader("Content-Length", fileStats.size.toString())
         .setHeader("Content-Disposition", `attachment; filename="${recordingFile.fileName}"`);
-      createReadStream(recordingFile.filePath).pipe(response);
+      pipeFile(recordingFile.filePath, response);
       return;
     }
 
@@ -453,7 +470,7 @@ app.get("/api/podcast/recordings/:recordingId/assets/:assetKind/download", requi
         .setHeader("Content-Type", recordingFile.mimeType)
         .setHeader("Content-Length", fileStats.size.toString())
         .setHeader("Content-Disposition", `attachment; filename="${recordingFile.fileName}"`);
-      createReadStream(recordingFile.filePath).pipe(response);
+      pipeFile(recordingFile.filePath, response);
       return;
     }
 
@@ -559,7 +576,7 @@ app.get("/api/library/public/:recordingId/assets/:assetKind/download", async (re
     if (recordingFile) {
       const fileStats = await stat(recordingFile.filePath);
       response.setHeader("Content-Type", recordingFile.mimeType).setHeader("Content-Length", fileStats.size.toString()).setHeader("Content-Disposition", `attachment; filename="${recordingFile.fileName}"`);
-      createReadStream(recordingFile.filePath).pipe(response);
+      pipeFile(recordingFile.filePath, response);
       return;
     }
     const archiveUrl = await appliance.getRecordingAssetUrl(request.params.recordingId, assetKind, { source: "web" });
@@ -602,7 +619,7 @@ app.get("/api/library/public/:recordingId/audio/:chunkIndex", async (request, re
     response.setHeader("Content-Type", "audio/mp4");
     response.setHeader("Content-Length", fileStats.size);
     response.setHeader("Content-Disposition", `inline; filename="section-${chunkIndex + 1}.m4a"`);
-    createReadStream(filePath).pipe(response);
+    pipeFile(filePath, response);
   } catch (error) {
     next(error);
   }
@@ -726,7 +743,7 @@ app.get("/api/library/:recordingId/audio/:chunkIndex", requireAdmin, async (requ
     const fileStats = await stat(filePath);
     response.setHeader("Content-Type", "audio/mp4");
     response.setHeader("Content-Length", fileStats.size);
-    createReadStream(filePath).pipe(response);
+    pipeFile(filePath, response);
   } catch (error) {
     next(error);
   }
@@ -778,7 +795,7 @@ app.get("/api/library/share/:token/assets/audio/download", async (request, respo
       .setHeader("Content-Type", recordingFile.mimeType)
       .setHeader("Content-Length", fileStats.size.toString())
       .setHeader("Content-Disposition", `attachment; filename="${recordingFile.fileName}"`);
-    createReadStream(recordingFile.filePath).pipe(response);
+    pipeFile(recordingFile.filePath, response);
   } catch (error) {
     next(error);
   }
@@ -805,7 +822,7 @@ app.get("/api/library/share/:token/audio/:chunkIndex", async (request, response,
     response.setHeader("Content-Type", "audio/mp4");
     response.setHeader("Content-Length", fileStats.size);
     response.setHeader("Content-Disposition", `attachment; filename="section-${chunkIndex + 1}.m4a"`);
-    createReadStream(filePath).pipe(response);
+    pipeFile(filePath, response);
   } catch (error) {
     next(error);
   }
