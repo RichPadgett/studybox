@@ -3,6 +3,9 @@ import { spawn, type ChildProcess } from "node:child_process";
 import type { BackupSyncState, MeetingState, OledDisplay, OledPage, OledPageId, PodcastState, SystemMetrics, WatchdogStatus, ZoomCloudRecordingStatus, ZoomRuntimeStatus } from "@studybox/shared";
 import { MockOledDisplay } from "./mock.js";
 
+/** Columns hidden by the enclosure on the left edge; nothing is drawn left of this. */
+const LEFT_MARGIN = 5;
+
 export class RaspberryPiOledDisplay implements OledDisplay {
   private readonly pages: MockOledDisplay;
   private readonly spiDevice = process.env.STUDYBOX_OLED_SPI_DEVICE ?? "/dev/spidev0.0";
@@ -168,10 +171,10 @@ export class RaspberryPiOledDisplay implements OledDisplay {
     if (page.id === "wifiSetup" && page.title.startsWith("WIFI STEP")) {
       // Step 1: QR joins the hotspot. Steps 2-3: QR opens the setup page.
       this.drawQr(frame, page.title === "WIFI STEP 1" ? WIFI_SETUP_QR : SETUP_PAGE_QR);
-      this.drawTextToFrame(frame, 66, 0, `STEP ${page.title.slice(-1)}`);
-      this.drawTextToFrame(frame, 66, 2, page.lines[0] ?? "");
-      this.drawTextToFrame(frame, 66, 3, page.lines[1] ?? "");
-      if (page.lines[2]) this.drawTextToFrame(frame, 66, 6, page.lines[2]);
+      this.drawTextToFrame(frame, 66 + LEFT_MARGIN, 0, `STEP ${page.title.slice(-1)}`);
+      this.drawTextToFrame(frame, 66 + LEFT_MARGIN, 2, page.lines[0] ?? "");
+      this.drawTextToFrame(frame, 66 + LEFT_MARGIN, 3, page.lines[1] ?? "");
+      if (page.lines[2]) this.drawTextToFrame(frame, 66 + LEFT_MARGIN, 6, page.lines[2]);
       return rotateFrame180(frame);
     }
     if (page.id === "wifiSetup" && page.title === "WIFI SEARCHING") {
@@ -221,7 +224,7 @@ export class RaspberryPiOledDisplay implements OledDisplay {
   }
 
   private drawTextToFrame(frame: number[][], x: number, page: number, text: string): void {
-    let cursor = x;
+    let cursor = Math.max(x, LEFT_MARGIN); // the case hides the first few columns
     for (const char of text.toUpperCase().slice(0, 18)) {
       const glyph = font[char] ?? font[" "];
       for (const column of [...glyph, 0x00]) {
@@ -257,12 +260,12 @@ export class RaspberryPiOledDisplay implements OledDisplay {
    */
   private drawQr(frame: number[][], bitmap: readonly string[]): void {
     const scale = 2;
-    const offset = Math.floor((64 - bitmap.length * scale) / 2);
+    const offset = Math.floor((64 - bitmap.length * scale) / 2); // QR is drawn LEFT_MARGIN px further right
     for (let y = 0; y < 64; y += 1) {
       for (let x = 0; x < 64; x += 1) {
         const row = bitmap[Math.floor((y - offset) / scale)];
         const dark = y >= offset && x >= offset && row?.[Math.floor((x - offset) / scale)] === "#";
-        if (!dark) frame[Math.floor(y / 8)][x] |= 1 << (y % 8);
+        if (!dark) frame[Math.floor(y / 8)][x + LEFT_MARGIN] |= 1 << (y % 8);
       }
     }
   }

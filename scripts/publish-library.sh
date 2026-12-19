@@ -22,7 +22,7 @@ fi
 [ -n "$PIN" ] || { echo "No PIN" >&2; exit 1; }
 [ "$#" -gt 0 ] || { sed -n '2,9p' "$0"; exit 1; }
 
-{ printf '%s\n' "$PIN"; cat <<'REMOTE'
+IFS= read -r -d '' REMOTE_SCRIPT <<'REMOTE' || true
 set -uo pipefail
 read -r PIN
 API=http://127.0.0.1:4000/api
@@ -71,4 +71,6 @@ PY
 done
 echo "Done: $ok ok, $fail need attention"
 REMOTE
-} | ssh -i "$SSH_KEY" "$SSH_TARGET" 'bash -s --' "$@"
+# The program travels in the command line (no secrets in it); only the PIN goes through stdin.
+QUOTED_ARGS=""; for a in "$@"; do QUOTED_ARGS+=" $(printf '%q' "$a")"; done
+printf '%s\n' "$PIN" | ssh -i "$SSH_KEY" "$SSH_TARGET" "bash -c $(printf '%q' "$REMOTE_SCRIPT") publish-library$QUOTED_ARGS"
