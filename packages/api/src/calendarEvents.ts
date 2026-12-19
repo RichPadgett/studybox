@@ -98,7 +98,7 @@ export function meetingTransitionEvent(
 
 export interface CalendarState {
   meeting: Pick<MeetingState, "status" | "title">;
-  settings: Pick<StudyBoxSettings, "schedule" | "zoom">;
+  settings: Pick<StudyBoxSettings, "schedule" | "zoom" | "testMode">;
 }
 
 export interface CalendarLogInput {
@@ -154,6 +154,14 @@ export class CalendarEventsSender {
     return Boolean(this.config.secret);
   }
 
+  /**
+   * Test mode: the calendar must hear nothing that could notify anyone. meeting.* and
+   * schedule.updated are dropped, and every other event reports the meeting as idle.
+   */
+  private visible(state: CalendarState): CalendarState {
+    return state.settings.testMode ? { ...state, meeting: { ...state.meeting, status: "idle" } } : state;
+  }
+
   /** Events waiting to be delivered (for tests and diagnostics). */
   pending(): CalendarEventBody[] {
     return this.queue.map((item) => item.body);
@@ -195,6 +203,13 @@ export class CalendarEventsSender {
   /** Compares current meeting and schedule state with what the calendar last heard. */
   observe(state: CalendarState = this.deps.getState()): void {
     if (!this.enabled || this.stopped) return;
+    if (state.settings.testMode) {
+      // Stay in step with reality but say nothing, so leaving test mode sends no stale transition.
+      this.lastMeetingStatus = state.meeting.status;
+      this.lastScheduleKey = scheduleKey(state.settings);
+      this.queue = this.queue.filter((item) => !item.body.event.startsWith("meeting.") && item.body.event !== "schedule.updated");
+      return;
+    }
     const status = state.meeting.status;
     const transition = meetingTransitionEvent(this.lastMeetingStatus, status);
     this.lastMeetingStatus = status;
@@ -212,7 +227,8 @@ export class CalendarEventsSender {
 
   enqueue(event: CalendarEventName, state: CalendarState = this.deps.getState()): CalendarEventBody | undefined {
     if (!this.enabled || this.stopped) return undefined;
-    const body = buildBody(event, state, this.now());
+    if (state.settings.testMode && (event.startsWith("meeting.") || event === "schedule.updated")) return undefined;
+    const body = buildBody(event, this.visible(state), this.now());
     const raw = JSON.stringify(body);
     if (event === "heartbeat") {
       // Only the newest heartbeat matters.
@@ -247,7 +263,7 @@ export class CalendarEventsSender {
    */
   sendOfflineSync(timeoutMs = 4_000): boolean {
     if (!this.enabled) return false;
-    const raw = JSON.stringify(buildBody("studybox.offline", this.deps.getState(), this.now()));
+    const raw = JSON.stringify(buildBody("studybox.offline", this.visible(this.deps.getState()), this.now()));
     const headers = signedHeaders(this.config.secret!, raw, this.now());
     const args = ["-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", String(Math.ceil(timeoutMs / 1000)), "-X", "POST"];
     for (const [name, value] of Object.entries(headers)) args.push("-H", `${name}: ${value}`);

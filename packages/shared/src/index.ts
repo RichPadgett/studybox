@@ -223,6 +223,10 @@ export interface ZoomSettings {
   meetingNumber: string;
   passcode?: string;
   joinUrl?: string;
+  /** Used instead of the real meeting while testMode is on, so nobody can join a test by accident. */
+  testMeetingNumber?: string;
+  testPasscode?: string;
+  testJoinUrl?: string;
   displayName: string;
   clientIdConfigured?: boolean;
   sdkSecretConfigured: boolean;

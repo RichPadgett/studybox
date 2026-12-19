@@ -180,3 +180,32 @@ test("without a secret nothing is sent and one line is logged", async () => {
   assert.equal(logs.length, 1);
   assert.equal(logs[0]!.action, "calendar-events.disabled");
 });
+
+test("test mode: the calendar hears no meeting events, reports idle, and no stale event on exit", async () => {
+  const withTest = (status: MeetingState["status"], testMode: boolean): CalendarState => {
+    const s = state(status);
+    return { ...s, settings: { ...s.settings, testMode } as CalendarState["settings"] };
+  };
+  let current = withTest("idle", true);
+  const { sender, requests } = harness([], () => current);
+  for (const status of ["starting", "live", "live", "ending", "idle"] as const) {
+    current = withTest(status, true);
+    sender.noteMeeting(current.meeting);
+  }
+  current = withTest("live", true);
+  sender.noteMeeting(current.meeting); // observed while muted, as the watch timer would
+  sender.enqueue("heartbeat", current);
+  sender.enqueue("schedule.updated", current);
+  await sender.flush();
+  const events = requests.map((request) => JSON.parse(request.body));
+  assert.deepEqual(events.map((e) => e.event), ["heartbeat"], "only a heartbeat may go out in test mode");
+  assert.equal(events[0].meeting.status, "idle", "a live test meeting must be reported as idle");
+
+  // Leaving test mode while the meeting state is unchanged must not replay a transition.
+  requests.length = 0;
+  current = withTest("live", false);
+  sender.noteMeeting(current.meeting);
+  await sender.flush();
+  sender.stop();
+  assert.deepEqual(requests.map((r) => JSON.parse(r.body).event), []);
+});

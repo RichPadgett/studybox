@@ -221,13 +221,14 @@ export class StudyBoxAppliance {
             : new MissingZoomRunnerClient(),
           async () => {
             const settings = this.settingsStore.get();
-            if (!settings.zoom.meetingNumber.trim()) {
+            const zoom = this.activeZoom();
+            if (!zoom.meetingNumber) {
               throw new Error("Zoom meeting number is required before StudyBox can start Zoom.");
             }
 
             return {
-              meetingNumber: settings.zoom.meetingNumber,
-              password: settings.zoom.passcode,
+              meetingNumber: zoom.meetingNumber,
+              password: zoom.passcode,
               displayName: settings.zoom.displayName || "StudyBox",
               sdkJwt: createZoomSdkJwt(getZoomConfig()),
               zak: await new ZoomZakService().getZak()
@@ -433,8 +434,17 @@ export class StudyBoxAppliance {
     return current;
   }
 
+  /** The meeting StudyBox joins: the test meeting while test mode is on (if one is set), otherwise the real one. */
+  private activeZoom(): { meetingNumber: string; passcode: string; joinUrl: string } {
+    const { testMode, zoom } = this.settingsStore.get();
+    if (testMode && zoom.testMeetingNumber?.trim()) {
+      return { meetingNumber: zoom.testMeetingNumber.trim(), passcode: zoom.testPasscode?.trim() ?? "", joinUrl: zoom.testJoinUrl?.trim() ?? "" };
+    }
+    return { meetingNumber: zoom.meetingNumber.trim(), passcode: zoom.passcode?.trim() ?? "", joinUrl: zoom.joinUrl?.trim() ?? "" };
+  }
+
   private async restoreMeetingIntent(): Promise<void> {
-    const meetingNumber = this.settingsStore.get().zoom.meetingNumber.trim();
+    const meetingNumber = this.activeZoom().meetingNumber;
     const intent = await this.meetingIntentStore.load(meetingNumber, this.meetingIntentMaxAgeMs);
     if (intent.desiredLive && this.podcast.getState().recoveredFinalization) {
       await this.meetingIntentStore.save(false, meetingNumber);
@@ -466,7 +476,7 @@ export class StudyBoxAppliance {
   }
 
   private async setMeetingDesiredLive(desiredLive: boolean): Promise<void> {
-    const meetingNumber = this.settingsStore.get().zoom.meetingNumber.trim();
+    const meetingNumber = this.activeZoom().meetingNumber;
     if (this.meetingDesiredLive === desiredLive && (desiredLive || !this.meetingIntentRequestedAt)) return;
     if (desiredLive && !this.meetingIntentRequestedAt) {
       this.meetingIntentRequestedAt = new Date().toISOString();
@@ -751,6 +761,9 @@ export class StudyBoxAppliance {
         ...current.zoom,
         ...settings.zoom,
         meetingNumber: settings.zoom.meetingNumber.trim() || current.zoom.meetingNumber,
+        testMeetingNumber: settings.zoom.testMeetingNumber?.trim() ?? "",
+        testPasscode: settings.zoom.testPasscode?.trim() ?? "",
+        testJoinUrl: settings.zoom.testJoinUrl?.trim() ?? "",
         passcode: settings.zoom.passcode?.trim() || current.zoom.passcode,
         joinUrl: settings.zoom.joinUrl?.trim() || current.zoom.joinUrl,
         displayName: settings.zoom.displayName.trim() || current.zoom.displayName
@@ -866,7 +879,7 @@ export class StudyBoxAppliance {
 
   private async startMeetingOnce(context: ActionContext): Promise<StudyBoxSnapshot> {
     await this.wakeOled();
-    if (!this.settingsStore.get().zoom.meetingNumber.trim()) {
+    if (!this.activeZoom().meetingNumber) {
       throw new Error("Zoom meeting number is required before StudyBox can start Zoom.");
     }
     await this.setMeetingDesiredLive(true);

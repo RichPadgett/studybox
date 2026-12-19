@@ -1252,8 +1252,14 @@ function SettingsView({ snapshot, saving, save, adminUnlocked, lockAdmin }: { sn
       <Panel title="Recording mode">
         <label className="toggleRow">
           <input type="checkbox" checked={draft.testMode} onChange={(e) => update({ ...draft, testMode: e.target.checked })} />
-          <span><strong>Test mode</strong><small>Keep test audio and Zoom files local. Do not publish to S3, backups, or the library.</small></span>
+          <span><strong>Test mode</strong><small>Keep test audio and Zoom files local (no S3, backups or library) and send nothing to the church calendar, so no one is notified. If a test meeting is set below, StudyBox uses it instead of the real one.</small></span>
         </label>
+        <div className="formGrid" style={{ marginTop: 12 }}>
+          <label>Test meeting number<input value={draft.zoom.testMeetingNumber ?? ""} onChange={(e) => update({ ...draft, zoom: { ...draft.zoom, testMeetingNumber: e.target.value } })} /></label>
+          <label>Test passcode<input value={draft.zoom.testPasscode ?? ""} onChange={(e) => update({ ...draft, zoom: { ...draft.zoom, testPasscode: e.target.value } })} /></label>
+          <label>Test join URL<input value={draft.zoom.testJoinUrl ?? ""} onChange={(e) => update({ ...draft, zoom: { ...draft.zoom, testJoinUrl: e.target.value } })} /></label>
+        </div>
+        {draft.testMode && <p className="mutedText" style={{ marginTop: 8 }}>{draft.zoom.testMeetingNumber?.trim() ? "Test mode is ON: using the test meeting; the calendar hears nothing." : "Test mode is ON: no test meeting set, so StudyBox would start the REAL meeting. The calendar hears nothing."}</p>}
       </Panel>
       <Panel title="Meeting behavior">
         <div className="formGrid">
