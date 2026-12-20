@@ -1146,6 +1146,11 @@ export class StudyBoxAppliance {
     return url;
   }
 
+  async hasZoomAsset(recordingId: string): Promise<boolean> {
+    const recording = (await this.podcast.listRecordings()).find((candidate) => candidate.id === recordingId);
+    return Boolean(recording?.assets?.some((asset) => asset.kind === "zoom" && (asset.status === "available" || asset.archiveProvider === "s3")));
+  }
+
   async attachZoomCloudRecording(startedAt: string, filePath: string): Promise<string> {
     const zoomDurationSeconds = await mediaDurationSeconds(filePath);
     if (!zoomDurationSeconds) {

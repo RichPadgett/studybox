@@ -892,7 +892,7 @@ function PublicLibraryDocument({ recordingId, recording, onBack }: { recordingId
 }
 
 function PublicLibraryShare({ token }: { token: string }) {
-  const [entry, setEntry] = useState<{ document: TranscriptDocument; fullText?: string }>();
+  const [entry, setEntry] = useState<{ document: TranscriptDocument; fullText?: string; hasZoom?: boolean }>();
   const [error, setError] = useState<string>();
   const [activeChunk, setActiveChunk] = useState(0);
   const [audioUrl, setAudioUrl] = useState<string>();
@@ -952,6 +952,7 @@ function PublicLibraryShare({ token }: { token: string }) {
           <div className="readerMeta"><span>{document.chunks.length} timed sections</span><span>{document.recordedAt ? `Recorded ${formatReaderDate(document.recordedAt)}` : `Updated ${formatReaderDate(document.updatedAt)}`}</span></div>
           <div className="readerAssetActions">
             <a className="readerDownload" href={`/api/library/share/${encodeURIComponent(token)}/assets/audio/download`} download><Download size={15} /> Download full audio</a>
+            {entry.hasZoom && <a className="readerDownload" href={`/api/library/share/${encodeURIComponent(token)}/assets/zoom/download`} download><Download size={15} /> Download Zoom video</a>}
             <a className="readerDownload" href={`/api/library/share/${encodeURIComponent(token)}`} download={`${transcriptTitle(document)}.json`}>Download transcript data</a>
           </div>
         </header>

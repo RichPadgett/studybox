@@ -770,23 +770,29 @@ app.get("/api/library/share/:token", async (request, response, next) => {
       response.status(404).json({ error: "Shared transcript not found" });
       return;
     }
-    response.json({ document, fullText: await appliance.library.readFullText(share.recordingId) });
+    response.json({ document, fullText: await appliance.library.readFullText(share.recordingId), hasZoom: await appliance.hasZoomAsset(share.recordingId) });
   } catch (error) {
     next(error);
   }
 });
 
-app.get("/api/library/share/:token/assets/audio/download", async (request, response, next) => {
+app.get("/api/library/share/:token/assets/:assetKind/download", async (request, response, next) => {
   try {
+    const assetKind = request.params.assetKind === "zoom" ? "zoom" : request.params.assetKind === "audio" ? "audio" : undefined;
     const share = libraryShares.get(request.params.token);
-    if (!share || !appliance.library.getDocument(share.recordingId)) {
+    if (!assetKind || !share || !appliance.library.getDocument(share.recordingId)) {
       response.status(404).json({ error: "Shared transcript not found" });
       return;
     }
 
-    const recordingFile = await appliance.getRecordingFile(share.recordingId, { source: "web" }, "audio");
+    const recordingFile = await appliance.getRecordingFile(share.recordingId, { source: "web" }, assetKind);
     if (!recordingFile) {
-      response.status(404).json({ error: "Shared recording audio not found" });
+      const archiveUrl = await appliance.getRecordingAssetUrl(share.recordingId, assetKind, { source: "web" });
+      if (archiveUrl) {
+        response.redirect(302, archiveUrl);
+        return;
+      }
+      response.status(404).json({ error: `Shared recording ${assetKind} not found` });
       return;
     }
 

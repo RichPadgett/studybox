@@ -69,8 +69,8 @@ export async function createLibraryShare(recordingId: string): Promise<{ token: 
   return request<{ token: string; url: string }>(`/api/library/${encodeURIComponent(recordingId)}/share`, { method: "POST" });
 }
 
-export async function getPublicLibraryShare(token: string): Promise<{ document: TranscriptDocument; fullText?: string }> {
-  return request<{ document: TranscriptDocument; fullText?: string }>(`/api/library/share/${encodeURIComponent(token)}`);
+export async function getPublicLibraryShare(token: string): Promise<{ document: TranscriptDocument; fullText?: string; hasZoom?: boolean }> {
+  return request<{ document: TranscriptDocument; fullText?: string; hasZoom?: boolean }>(`/api/library/share/${encodeURIComponent(token)}`);
 }
 
 export async function searchPublicLibrary(query: string): Promise<TranscriptSearchResult[]> {
